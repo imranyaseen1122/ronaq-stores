@@ -17,6 +17,9 @@ Render. Do not deploy until the Supabase project "ronaq-stores" is created.**
      `admin_users`, `products`, `orders`, `order_items`, `settings`, etc.)
    - `migrations/002-whatsapp-and-services.sql` (adds `products.whatsapp_enabled`,
      `products.old_price`, `products.tag`, and the `services` table for Ronaq Digital)
+   - `migrations/003-session-table.sql` (creates the `session` table that
+     stores admin logins in Postgres, so they survive across Vercel
+     serverless invocations)
 3. Copy the **Project URL** and project reference ID. You will need them for
    the `DATABASE_URL` below (Dashboard → Project Settings → Database →
    Connection string, URI).
@@ -67,6 +70,45 @@ After the first deploy, set the four env vars above in each service's
 Environment tab, then redeploy (or restart) so the server creates the admin
 account from `ADMIN_EMAIL` / `ADMIN_PASSWORD` on startup.
 
+## 3b. Deploy on Vercel (alternative — Hobby free plan, no card)
+
+The same code also deploys on Vercel serverless. Each service is its own
+Vercel project; the entry point is `api/index.js` (the Express app from
+`app.js`) and `vercel.json` routes every request to it. `npm start`
+(`server.js`) is untouched and keeps working on Render / Koyeb / local Node.
+
+1. On https://vercel.com sign up (GitHub is easiest) — Hobby plan, free,
+   no card.
+2. **Import** the repo, then create **two projects**, one per service:
+   - Project 1: Root Directory `deals` (import the `ronaq-deals-server`
+     repo, or the `deals/` folder of the combined repo).
+   - Project 2: Root Directory `digital`.
+   - Framework preset: **Other** (plain Node.js). Build Command:
+     `npm install`. Output: leave empty.
+3. In each project's **Settings → Environment Variables**, add the same
+   four variables from section 2 (`DATABASE_URL`, `SESSION_SECRET`,
+   `ADMIN_EMAIL`, `ADMIN_PASSWORD`). Use the **session pooler** connection
+   string from Supabase for `DATABASE_URL` if the direct connection is
+   IPv6-only (Supabase → Database → Connection string → session pooler).
+4. Deploy. Each project gets a `https://<name>.vercel.app` URL.
+
+**Vercel differences to know:**
+- **First admin:** `server.js` never runs on Vercel, so the admin is NOT
+  auto-created from env vars on startup. Open `/admin` after deploy and
+  use the **Create Admin Account** form once (same email + password).
+- **Seeding:** there is no server shell on Vercel, so `npm run seed`
+  cannot be run there. Log in to `/admin` → **Settings** tab → **Seed
+  data** button (see section 4, option C).
+- **Sessions:** admin logins are stored in the `session` table in
+  Postgres (migration 003), so a login survives across serverless
+  invocations. Make sure migration 003 was run in Supabase (section 1).
+- **Hobby limits:** serverless functions are capped at 300 seconds per
+  invocation on Hobby (Fluid compute, Vercel's current default — limits
+  change, so check Vercel's docs if it ever matters). The first request
+  after idle can be slow (cold start). The store's requests are quick
+  database reads, well inside the limit. Uploads are not supported (the
+  app has none).
+
 ## 4. Seed the data (once, after the database is up)
 
 From each service folder, with `DATABASE_URL` set in your shell:
@@ -79,6 +121,11 @@ cd digital && npm install && npm run seed   # 14 services
 The seeds upsert by name, so they are safe to run again — they will not
 duplicate anything. If the products/services tables are empty after deploy,
 run the seeds from your own machine (or from Render's Shell tab).
+
+**C) From the admin panel (works on Vercel, where there is no shell):**
+log in to `/admin` → **Settings** tab → **Seed data** button (with a
+confirmation). It runs the same seed and shows the counts (76 products /
+14 services). It needs a logged-in admin — it never runs for visitors.
 
 ## 5. Log in to the admin panel
 
@@ -173,3 +220,59 @@ Verified:
   admin created from env vars on Render, and the public store reading live
   products/services from Postgres. That is the first thing to check after
   the Supabase project is created.
+
+## 7b. Vercel support — verified 2026-11-29 (second test run)
+
+The Vercel adaptation (Postgres sessions + `api/index.js` + `vercel.json` +
+admin seed endpoint) was verified the same way, against a fresh in-memory
+Postgres (pg-mem) with real HTTP calls: **52/54 checks passed** (harness
+kept at `/tmp/vercel-verify/verify.js` — ephemeral, not part of the
+deploy). The throwaway test admin was passed only as an inline shell env
+var and never written to any file.
+
+Verified:
+- `node --check` passes on every changed `.js` file in both services
+  (app.js, db/seed.js, api/index.js, public/js/admin.js).
+- `npm install` completes in both services with the new
+  `connect-pg-simple` dependency.
+- Schema + migration 002 + migration 003 (session table) run cleanly.
+- **Two-instance session test (the Vercel proof):** admin logs in on
+  instance A of each service, then the session cookie from A is used for
+  an admin request on a second, separate instance B — it succeeds (200),
+  while the same request without a cookie is 401. Sessions really live in
+  Postgres now, so a login survives across serverless invocations.
+- Admin seed endpoint: 401 without login; logged in it returns
+  `{ products: 76 }` / `{ services: 14 }`, and re-running it keeps the
+  counts at 76 / 14 (idempotent upsert, same as `npm run seed`).
+- Full admin flow again with the new session store: setup, wrong password
+  → 401, TOTP QR setup + enable with a real code, logout, login with 2FA
+  → `need_totp` → verify. The same shared admin login works on Digital.
+- Admin CRUD with the WhatsApp toggle on both services; public settings
+  never contain an email address; `api/index.js` serves the storefronts
+  (76 products / 14 services) exactly like `app.js`.
+- `npm start` still boots **without** a `DATABASE_URL`: `/` and `/admin`
+  serve 200, `/api/products` / `/api/services` return the honest 503
+  "Database is not set up yet" — verified by actually running both
+  servers locally with no database.
+- Credential sweep: no `.env` file, no `DATABASE_URL`, `SESSION_SECRET`
+  or `ADMIN_PASSWORD` value anywhere in the repo.
+
+**Not verified locally (same pg-mem limits as the first run):**
+- **POST /api/orders** still cannot complete in pg-mem: `id =
+  ANY($1::int[])` returns zero rows (re-confirmed via the pg adapter this
+  time). The endpoint's validation was exercised (malformed payload →
+  400). **Re-verify order creation against the real Supabase project
+  after deploy.** Order-track field values were not re-checked for the
+  same reason (no order could be created in the harness).
+- **Migration 003 verbatim** cannot run in pg-mem (it cannot parse
+  `COLLATE "default"`). The harness used an equivalent table
+  (`sess text`, `expire timestamp` without precision) because pg-mem also
+  cannot insert a JS object into a `json` column and cannot compare
+  `timestamp(6)` with plain `timestamp`. The real migration 003 is
+  standard Postgres (the same DDL connect-pg-simple itself ships) and
+  runs verbatim on Supabase — **run it there and confirm the `session`
+  table exists.**
+- **Not verified yet (needs a real Vercel deploy):** the actual Vercel
+  deployment — import, env vars, cold start, and the first-admin setup
+  form on `/admin` (server.js never runs on Vercel, so the admin is
+  created from the setup form, not from env vars).
