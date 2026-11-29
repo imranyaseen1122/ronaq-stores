@@ -276,3 +276,15 @@ Verified:
   deployment — import, env vars, cold start, and the first-admin setup
   form on `/admin` (server.js never runs on Vercel, so the admin is
   created from the setup form, not from env vars).
+
+## Speed notes (2026-11-30)
+- Functions run in `bom1` (Mumbai, `vercel.json` regions) — next to the Supabase
+  DB in ap-south-1, so the catalogue API is not slowed by a US-to-Mumbai hop.
+- Public catalogue APIs (`/api/products`, `/api/services`, single-item, reviews,
+  `/api/public-settings`) send `Cache-Control: public, max-age=0, s-maxage=60,
+  stale-while-revalidate=300` — the edge serves repeat visits, new items appear
+  within ~60s. Never cache admin / checkout / per-order endpoints.
+- `index.html`, `cart.html`, `admin.html` are ALSO copied into `public/` so the
+  edge serves the page shell statically. The root copies stay as the Express
+  fallback — when you edit a page, update BOTH copies and redeploy.
+- Logos in `public/images/logo.png` are 512px palette PNGs (~34KB).
